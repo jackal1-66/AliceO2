@@ -210,7 +210,10 @@ o2_add_executable(qed-fast-gen
                                         O2::DataFormatsFT0
                                         O2::DataFormatsFV0
                                         O2::ITSMFTSimulation
+                                        O2::ITSBase
+                                        O2::MFTBase
                                         ROOT::Core
+                                        ROOT::Geom
                                         onnxruntime::onnxruntime
                                         Boost::program_options)
 

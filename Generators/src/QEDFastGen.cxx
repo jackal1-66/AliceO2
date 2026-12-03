@@ -32,6 +32,8 @@
 #include "DataFormatsFT0/HitType.h"
 #include "DataFormatsFV0/Hit.h"
 #include "ITSMFTSimulation/Hit.h"
+#include "QEDChannelFinder.h"
+#include "QEDChipFrame.h"
 
 // AliceO2 naming conventions
 #include "DetectorsCommonDataFormats/DetectorNameConf.h"
@@ -39,10 +41,14 @@
 #include "MathUtils/Cartesian.h"  // o2::math_utils::Point3D / Vector3D
 
 #include <algorithm>
+#include <unordered_map>
+#include <array>
+#include <cstdio>
 #include <chrono>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <functional>
 #include <iostream>
 #include <map>
 #include <memory>
@@ -62,6 +68,7 @@ struct QuantileScaler {
   std::vector<float> references;                     // size Q, sorted ascending
   std::vector<std::vector<float>> quantiles_by_feat; // [n_feat][Q]
   int n_features{};
+  bool uniform{}; // references == linspace(0, 1, Q) (sklearn): direct index instead of a binary search
 
   static float interp(const std::vector<float>& xs,
                       const std::vector<float>& ys, float z)
@@ -86,7 +93,15 @@ struct QuantileScaler {
     constexpr float INV_SQRT2 = 1. / std::sqrt(2.f);
     for (int i = 0; i < n_features; ++i) {
       const float u = 0.5f * (1.f + std::erff(row[i] * INV_SQRT2));
-      row[i] = interp(references, quantiles_by_feat[i], u);
+      if (uniform) {
+        const auto& ys = quantiles_by_feat[i];
+        const int n = static_cast<int>(ys.size());
+        const float x = std::min(std::max(u, 0.f), 1.f) * (n - 1);
+        const int lo = std::min(static_cast<int>(x), n - 2);
+        row[i] = ys[lo] + (x - lo) * (ys[lo + 1] - ys[lo]);
+      } else {
+        row[i] = interp(references, quantiles_by_feat[i], u);
+      }
     }
   }
 };
@@ -107,6 +122,112 @@ struct OrtSession {
   std::vector<const char*> output_names;
 };
 
+// -- Per-side generation (optional side_tables.json)
+// A detector with hits on two sides of the IP (FDD: A at z > 0, C at z < 0) whose events are
+// one-sided: the side is drawn once per event from P(A | pattern, n_hits), passed to the flow as
+// one extra ctx column (1 = A, 0 = C), and every hit is inverse-scaled with that side's own
+// quantile table, so it cannot land on the other side.
+struct SideTable {
+  int n_max{};
+  std::map<std::string, std::vector<double>> by_pattern; // pattern key -> P(A | n = 1..n_max)
+  std::vector<double> def;                               // fallback for patterns not in the table
+  QuantileScaler scaler_A, scaler_C;
+  double p_A(const std::string& pkey, int n) const
+  {
+    auto it = by_pattern.find(pkey);
+    const auto& row = (it != by_pattern.end()) ? it->second : def;
+    return row[std::min(n, n_max) - 1];
+  }
+};
+
+// -- FT0 per-channel clusters (optional ft0_clusters.json)
+// A real QED FT0 event is a coherent burst of photo-electrons (= hits, for the digitiser) in one channel, the leader
+// (~90 % of the hits), plus "satellites" in the neighbouring channels (1.8 cm, 40 ps away).  The flow generates the
+// leader: mean position, mean time and logNpe = ln(n + U - 1/2); it is written as n = floor(exp(logNpe) + 1/2) hits at
+// its position (the channel is looked up once).  Its satellites are a real satellite set drawn from the library cell of
+// the leader's channel and n bin (fallback: channel only): channel, position, time - leader time, n per satellite.
+// Every hit is at its cluster's time + a residual drawn from the table of the cluster's n bin.
+struct Ft0Clusters {
+  bool on{};
+  std::vector<int> n_edges;             // n bins of the residual table
+  std::vector<std::vector<float>> dt_q; // per bin: equally spaced quantiles of hit time - cluster mean time, ns
+  static constexpr int kMaxHits = 5000; // per cluster (real maximum ~ 1 500)
+  int n_hits(float logNpe) const { return std::clamp(static_cast<int>(std::floor(std::exp(logNpe) + 0.5f)), 1, kMaxHits); }
+  std::vector<int> lead_n_edges;                                      // satellite library bins in the leader n
+  std::unordered_map<int, std::vector<std::vector<float>>> sat_sets; // key(channel, bin); set = [m, (ch, x, y, z, dt, n) x m]
+  static int sat_key(int ch, int bin) { return ch * 64 + bin + 1; }   // bin -1: channel only
+  /// a satellite set for a leader in channel ch with n hits; nullptr: none
+  const std::vector<float>* satellites(int ch, int n, double u) const
+  {
+    int b = 0;
+    while (b + 2 < static_cast<int>(lead_n_edges.size()) && n >= lead_n_edges[b + 1])
+      ++b;
+    for (int k : {sat_key(ch, b), sat_key(ch, -1)}) {
+      auto it = sat_sets.find(k);
+      if (it != sat_sets.end() && !it->second.empty())
+        return &it->second[std::min(static_cast<size_t>(u * it->second.size()), it->second.size() - 1)];
+    }
+    return nullptr;
+  }
+  float dt(int n, double u) const
+  {
+    int b = 0;
+    while (b + 2 < static_cast<int>(n_edges.size()) && n >= n_edges[b + 1])
+      ++b;
+    const auto& q = dt_q[b];
+    const double x = u * (q.size() - 1);
+    const int lo = std::min(static_cast<int>(x), static_cast<int>(q.size()) - 2);
+    return q[lo] + static_cast<float>(x - lo) * (q[lo + 1] - q[lo]);
+  }
+};
+
+// -- FV0 leader + satellites (optional fv0_satellites.json; prep_fv0_sat.py)
+// FV0 hits with Edep > 0 come in showers (2.4 per event, a third of the hit cells with >= 2 hits).  The flow generates
+// the leader of each event (its highest-Edep hit); the other hits are a real satellite set drawn from the library cell
+// of the leader's cell, the event group (FT0 fired + 2 * ITS fired) and the leader's bins in two of its features (Edep,
+// time; fallbacks: any time bin, any Edep bin, any group): cell, position, time - leader time (ns), Edep per satellite.
+struct Fv0Satellites {
+  bool on{};
+  std::array<int, 2> lead_bin_feature{};                             // full-layout index of the two binned leader features
+  std::array<std::vector<double>, 2> lead_bin_edges;
+  std::unordered_map<int, std::vector<std::vector<float>>> sets;     // set = [m, leader x y z, (cell, x, y, z, dt, Edep) x m]
+  static int key(int cell, int group, int b0, int b1) { return ((cell * 8 + group + 1) * 8 + b0 + 1) * 8 + b1 + 1; } // -1: any
+  const std::vector<float>* draw(int cell, int group, const std::vector<float>& f, double u) const
+  {
+    int b[2] = {0, 0};
+    for (int i = 0; i < 2; ++i)
+      while (b[i] + 2 < static_cast<int>(lead_bin_edges[i].size()) && f[lead_bin_feature[i]] >= lead_bin_edges[i][b[i] + 1])
+        ++b[i];
+    for (int k : {key(cell, group, b[0], b[1]), key(cell, group, b[0], -1), key(cell, group, -1, -1), key(cell, -1, -1, -1)}) {
+      auto it = sets.find(k);
+      if (it != sets.end() && !it->second.empty())
+        return &it->second[std::min(static_cast<size_t>(u * it->second.size()), it->second.size() - 1)];
+    }
+    return nullptr;
+  }
+  /// the satellites of leader f (full FV0 layout) in channel id, appended as full-layout rows with their cells.  A
+  /// satellite is placed at f + its offset from the real leader when cellAt (x, y, z -> cell, -1: none) gives its cell
+  /// there (FV0 cells are up to ~30 cm wide: a shower stays a shower), else at its absolute position.
+  template <typename Rng, typename CellAt>
+  void expand(const std::vector<float>& f, int id, int group, Rng& rng, CellAt cellAt,
+              std::vector<std::pair<int, std::vector<float>>>& out) const
+  {
+    const auto* s = draw(id, group, f, std::uniform_real_distribution<double>(0., 1.)(rng));
+    for (int k = 0; s && k < static_cast<int>((*s)[0]); ++k) {
+      const float* L = s->data() + 1;
+      const float* r = s->data() + 4 + 6 * k;
+      float p[3] = {f[0] + r[1] - L[0], f[1] + r[2] - L[1], f[2] + r[3] - L[2]};
+      if (cellAt(p[0], p[1], p[2]) != static_cast<int>(r[0]))
+        p[0] = r[1], p[1] = r[2], p[2] = r[3];
+      std::vector<float> h(f.size(), 0.f);
+      h[0] = h[8] = p[0], h[1] = h[9] = p[1], h[2] = h[10] = p[2]; // end = start (not generated)
+      h[3] = f[3] + r[4];
+      h[4] = r[5];
+      out.emplace_back(static_cast<int>(r[0]), std::move(h));
+    }
+  }
+};
+
 // -- All artefacts retrieved from disk
 struct Artefacts {
   std::vector<std::string> detectors;     // full ordered list from model_cfg.json (defines the context-vector layout)
@@ -122,6 +243,9 @@ struct Artefacts {
   std::map<std::string, std::map<std::string, HitPmf>> cdfs;
   std::vector<std::vector<std::string>> patterns;
   std::vector<double> probs;
+  std::map<std::string, SideTable> sides; // optional per-side generation (side_tables.json)
+  Ft0Clusters ft0_clusters;               // optional FT0 per-channel clusters (ft0_clusters.json)
+  Fv0Satellites fv0_satellites;           // optional FV0 leader + satellites (fv0_satellites.json)
 };
 
 // -- Helpers
@@ -370,24 +494,48 @@ static Artefacts load_artefacts(const std::string& dir, int n_threads,
     }
   }
 
+  // QuantileTransformer table. JSON layout: quantiles[q_idx][feat_idx] transposed to
+  // quantiles_by_feat[feat_idx][q_idx]
+  auto parse_scaler = [](const json& v) {
+    QuantileScaler sc;
+    sc.references = v["references"].get<std::vector<float>>();
+    const int n_r = static_cast<int>(sc.references.size());
+    sc.uniform = n_r >= 2;
+    for (int q = 0; q < n_r && sc.uniform; ++q)
+      sc.uniform = std::fabs(sc.references[q] - static_cast<double>(q) / (n_r - 1)) < 1e-6;
+    auto q_raw = v["quantiles"].get<std::vector<std::vector<float>>>();
+    const int n_q = static_cast<int>(q_raw.size());
+    const int n_f = n_q > 0 ? static_cast<int>(q_raw[0].size()) : 0;
+    sc.n_features = n_f;
+    sc.quantiles_by_feat.resize(n_f);
+    for (int f = 0; f < n_f; ++f) {
+      sc.quantiles_by_feat[f].resize(n_q);
+      for (int q = 0; q < n_q; ++q)
+        sc.quantiles_by_feat[f][q] = q_raw[q][f];
+    }
+    return sc;
+  };
+
   // scalers.json
   {
     auto j = open_json("scalers.json");
+    for (auto& [det, v] : j.items())
+      art.scalers[det] = parse_scaler(v);
+  }
+
+  // side_tables.json (optional)
+  if (std::ifstream(dir + "side_tables.json").good()) {
+    auto j = open_json("side_tables.json");
     for (auto& [det, v] : j.items()) {
-      QuantileScaler sc;
-      sc.references = v["references"].get<std::vector<float>>();
-      // JSON layout: quantiles[q_idx][feat_idx] transposed to quantiles_by_feat[feat_idx][q_idx]
-      auto q_raw = v["quantiles"].get<std::vector<std::vector<float>>>();
-      const int n_q = static_cast<int>(q_raw.size());
-      const int n_f = n_q > 0 ? static_cast<int>(q_raw[0].size()) : 0;
-      sc.n_features = n_f;
-      sc.quantiles_by_feat.resize(n_f);
-      for (int f = 0; f < n_f; ++f) {
-        sc.quantiles_by_feat[f].resize(n_q);
-        for (int q = 0; q < n_q; ++q)
-          sc.quantiles_by_feat[f][q] = q_raw[q][f];
-      }
-      art.scalers[det] = std::move(sc);
+      SideTable st;
+      st.n_max = v["n_max"].get<int>();
+      for (auto& [k, row] : v["by_pattern"].items())
+        st.by_pattern[k] = row.get<std::vector<double>>();
+      st.def = v["default"].get<std::vector<double>>();
+      st.scaler_A = parse_scaler(v["scalers"]["A"]);
+      st.scaler_C = parse_scaler(v["scalers"]["C"]);
+      art.sides[det] = std::move(st);
+      LOG(info) << det << ": generated per side (side_tables.json)";
     }
   }
 
@@ -396,6 +544,46 @@ static Artefacts load_artefacts(const std::string& dir, int n_threads,
     auto j = open_json("flow_features.json");
     for (auto& [det, v] : j.items())
       art.features[det] = v.get<std::vector<std::string>>();
+  }
+
+  // fv0_satellites.json (optional)
+  if (std::ifstream(dir + "fv0_satellites.json").good()) {
+    auto j = open_json("fv0_satellites.json");
+    art.fv0_satellites.on = true;
+    for (int i = 0; i < 2; ++i) {
+      art.fv0_satellites.lead_bin_feature[i] = j["lead_bins"][i]["feature"].get<int>();
+      art.fv0_satellites.lead_bin_edges[i] = j["lead_bins"][i]["edges"].get<std::vector<double>>();
+    }
+    for (auto& [k, v] : j["sets"].items()) { // "cell_group_bin0_bin1"
+      int c[4];
+      std::sscanf(k.c_str(), "%d_%d_%d_%d", &c[0], &c[1], &c[2], &c[3]);
+      art.fv0_satellites.sets[Fv0Satellites::key(c[0], c[1], c[2], c[3])] = v.get<std::vector<std::vector<float>>>();
+    }
+    LOG(info) << "FV0: leader + real satellite sets (fv0_satellites.json)";
+  }
+
+  // ft0_clusters.json (optional): needs the FT0Hit.logNpe feature
+  if (std::ifstream(dir + "ft0_clusters.json").good()) {
+    auto j = open_json("ft0_clusters.json");
+    const auto& names = art.features["FT0"];
+    if (std::find(names.begin(), names.end(), "FT0Hit.logNpe") == names.end()) {
+      LOG(fatal) << "ft0_clusters.json present but FT0 does not generate FT0Hit.logNpe";
+    }
+    art.ft0_clusters.on = true;
+    art.ft0_clusters.n_edges = j["dt_ns"]["n_edges"].get<std::vector<int>>();
+    art.ft0_clusters.dt_q = j["dt_ns"]["quantiles"].get<std::vector<std::vector<float>>>();
+    if (j.contains("satellites")) {
+      art.ft0_clusters.lead_n_edges = j["satellites"]["lead_n_edges"].get<std::vector<int>>();
+      for (auto& [k, v] : j["satellites"]["sets"].items()) {
+        const auto u = k.find('_');
+        art.ft0_clusters.sat_sets[Ft0Clusters::sat_key(std::stoi(k.substr(0, u)), std::stoi(k.substr(u + 1)))] =
+          v.get<std::vector<std::vector<float>>>();
+      }
+    }
+    if (art.ft0_clusters.dt_q.size() + 1 != art.ft0_clusters.n_edges.size()) {
+      LOG(fatal) << "ft0_clusters.json: quantile tables do not match n_edges";
+    }
+    LOG(info) << "FT0: generated per channel cluster (ft0_clusters.json)";
   }
 
   // hit_count_cdfs.json
@@ -470,11 +658,61 @@ static Artefacts load_artefacts(const std::string& dir, int n_threads,
   return art;
 }
 
+// -- Full feature layout
+// The hit makers below and the channel finder index the production feature layout.  An artefact may generate
+// only a subset (what the digitiser reads, export_slim.py): generated features are placed by name, the rest get
+// defaults -- start position = end position, momentum / energies / HitValue 0.
+static const std::map<std::string, std::vector<std::string>> kFullLayout = {
+  {"FDD", {"FDDHit.mPos.fCoordinates.fX", "FDDHit.mPos.fCoordinates.fY", "FDDHit.mPos.fCoordinates.fZ", "FDDHit.mTime",
+           "FDDHit.mHitValue", "FDDHit.mNphot"}},
+  {"FT0", {"FT0Hit.mPos.fCoordinates.fX", "FT0Hit.mPos.fCoordinates.fY", "FT0Hit.mPos.fCoordinates.fZ", "FT0Hit.mTime",
+           "FT0Hit.mHitValue", "FT0Hit.logNpe"}}, // logNpe: clusters only (ft0_clusters.json)
+  {"FV0", {"FV0Hit.mPos.fCoordinates.fX", "FV0Hit.mPos.fCoordinates.fY", "FV0Hit.mPos.fCoordinates.fZ", "FV0Hit.mTime",
+           "FV0Hit.mHitValue", "FV0Hit.mMomentumStart.fCoordinates.fX", "FV0Hit.mMomentumStart.fCoordinates.fY",
+           "FV0Hit.mMomentumStart.fCoordinates.fZ", "FV0Hit.mPositionStart.fCoordinates.fX",
+           "FV0Hit.mPositionStart.fCoordinates.fY", "FV0Hit.mPositionStart.fCoordinates.fZ", "FV0Hit.mEnergyStart"}}};
+
+/// for each slot of the full layout, the index of the generated feature (-1: not generated); empty: nothing to do
+static std::vector<int> full_layout_map(const std::string& det, const std::vector<std::string>& names)
+{
+  auto it = kFullLayout.find(det);
+  if (it == kFullLayout.end() || it->second == names)
+    return {};
+  std::vector<int> map;
+  for (const auto& full : it->second) {
+    auto p = std::find(names.begin(), names.end(), full);
+    map.push_back(p == names.end() ? -1 : int(p - names.begin()));
+  }
+  return map;
+}
+
+static std::vector<float> to_full_layout(const std::vector<int>& map, const std::vector<float>& hit)
+{
+  std::vector<float> full(map.size(), 0.f);
+  for (size_t k = 0; k < map.size(); ++k)
+    if (map[k] >= 0)
+      full[k] = hit[map[k]];
+  if (map.size() == 12) // FV0: start position = end position when not generated
+    for (int k = 8; k < 11; ++k)
+      if (map[k] < 0)
+        full[k] = full[k - 8];
+  return full;
+}
+
 // -- Simulation
 // Event: maps each detector name to a list of hit feature-vectors [n_hits][n_features]
 using Event = std::map<std::string, std::vector<std::vector<float>>>;
 
-static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19937& rng)
+// Optional per-detector rejection step (ITS / MFT layer shares, QEDChipFrame.h): candidates are generated
+// `oversample` times the hit count and accepted with `accept`; events short of accepted hits are topped up
+// with further rounds, so the hit-count PMFs are kept and the accepted hits follow the corrected distribution.
+struct HitFilter {
+  double oversample{1.};
+  std::function<bool(const std::vector<float>&, std::mt19937&)> accept;
+};
+
+static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19937& rng,
+                                   const std::map<std::string, HitFilter>& filters = {})
 {
   const auto& dets = art.detectors;         // full list: defines the context-vector layout
   const auto& sim_dets = art.sim_detectors; // only these are sampled and returned
@@ -502,7 +740,7 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
   }
 
   // Stage 2: sample hit counts per active detector.
-  struct HitEntry { int ev_idx; int n_hits; std::string pkey; };
+  struct HitEntry { int ev_idx; int n_hits; std::string pkey; int side{-1}; }; // side: 1 = A, 0 = C
   std::map<std::string, std::vector<HitEntry>> det_entries;
 
   for (int i = 0; i < n_events; ++i) {
@@ -539,7 +777,10 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
       if (n_hits == 0)
         continue;
 
-      det_entries[det].push_back({i, n_hits, pkey});
+      int side = -1;
+      if (auto st = art.sides.find(det); st != art.sides.end())
+        side = std::uniform_real_distribution<double>(0., 1.)(rng) < st->second.p_A(pkey, n_hits) ? 1 : 0;
+      det_entries[det].push_back({i, n_hits, pkey, side});
     }
   }
 
@@ -558,14 +799,15 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
   std::map<std::string, std::map<int, std::vector<std::vector<float>>>> all_hits;
   Ort::MemoryInfo mem_info = Ort::MemoryInfo::CreateCpu(OrtArenaAllocator, OrtMemTypeDefault);
 
-  for (const auto& det : sim_dets) {
-    if (!det_entries.count(det) || det_entries.at(det).empty())
-      continue;
-
-    const auto& entries          = det_entries.at(det);
+  // generated hits of each entry, in entry order
+  auto generate = [&](const std::string& det, const std::vector<HitEntry>& entries) {
+    std::vector<std::vector<std::vector<float>>> gen;
+    gen.reserve(entries.size());
     const QuantileScaler& sc     = art.scalers.at(det);
     int n_feat                   = art.n_features.at(det);
     const OrtSession& os         = art.sessions.at(det);
+    const SideTable* side_tab    = art.sides.count(det) ? &art.sides.at(det) : nullptr;
+    const int n_ctx              = art.n_ctx + (side_tab ? 1 : 0); // + side column
 
     int total = 0;
     for (const auto& e : entries)
@@ -575,13 +817,16 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
     for (auto& v : x_data)
       v = normal(rng);
 
-    std::vector<float> ctx_data(total * art.n_ctx);
+    std::vector<float> ctx_data(total * n_ctx);
     {
       int off = 0;
       for (const auto& e : entries) {
         const std::vector<float>& ctx_row = ctx_cache.at(e.pkey);
-        for (int r = 0; r < e.n_hits; ++r)
-          std::copy(ctx_row.begin(), ctx_row.end(), ctx_data.begin() + (off + r) * art.n_ctx);
+        for (int r = 0; r < e.n_hits; ++r) {
+          std::copy(ctx_row.begin(), ctx_row.end(), ctx_data.begin() + (off + r) * n_ctx);
+          if (side_tab)
+            ctx_data[(off + r) * n_ctx + art.n_ctx] = static_cast<float>(e.side);
+        }
         off += e.n_hits;
       }
     }
@@ -600,12 +845,12 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
       const int sz = nrows * n_feat;
 
       float* x_slice = x_data.data() + static_cast<size_t>(row0) * n_feat;
-      float* ctx_slice = ctx_data.data() + static_cast<size_t>(row0) * art.n_ctx;
+      float* ctx_slice = ctx_data.data() + static_cast<size_t>(row0) * n_ctx;
 
       t_vec.resize(nrows);
       std::array<int64_t, 2> x_shape{nrows, n_feat};
       std::array<int64_t, 1> t_shape{nrows};
-      std::array<int64_t, 2> c_shape{nrows, art.n_ctx};
+      std::array<int64_t, 2> c_shape{nrows, n_ctx};
 
       // One velocity evaluation: returns Run() output holding v(x_in, t_scalar, ctx).
       auto eval_velocity = [&](float* x_in, float t_scalar) {
@@ -618,7 +863,7 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
           mem_info, t_vec.data(), static_cast<size_t>(nrows),
           t_shape.data(), t_shape.size());
         Ort::Value c_tensor = Ort::Value::CreateTensor<float>(
-          mem_info, ctx_slice, static_cast<size_t>(nrows) * art.n_ctx,
+          mem_info, ctx_slice, static_cast<size_t>(nrows) * n_ctx,
           c_shape.data(), c_shape.size());
 
         std::vector<Ort::Value> inputs;
@@ -657,19 +902,93 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
       }
     }
 
+    // Cylindrical position features: a feature pair named "<prefix>.fR" / "<prefix>.fPhi" in
+    // flow_features.json is generated as (r, phi) and converted back to (x, y) in place after the
+    // inverse scaling, so the hit makers below still receive cartesian coordinates.  Layered
+    // detectors (ITS) sit on thin cylinders that are sharp in r but blurred when x and y are
+    // generated separately.  Artefacts without such names are unaffected.
+    std::vector<std::pair<int, int>> cyl_pairs;
+    {
+      const auto& names = art.features.at(det);
+      const std::string R = ".fR", PHI = ".fPhi";
+      for (int i = 0; i < static_cast<int>(names.size()); ++i) {
+        const auto& n = names[i];
+        if (n.size() <= R.size() || n.compare(n.size() - R.size(), R.size(), R) != 0)
+          continue;
+        const std::string phi_name = n.substr(0, n.size() - R.size()) + PHI;
+        for (int j = 0; j < static_cast<int>(names.size()); ++j)
+          if (names[j] == phi_name)
+            cyl_pairs.emplace_back(i, j);
+      }
+    }
+
+    const auto layout = full_layout_map(det, art.features.at(det));
     const float* hits_ptr = x_data.data();
     int offset = 0;
     for (const auto& e : entries) {
+      const QuantileScaler& esc = side_tab ? (e.side == 1 ? side_tab->scaler_A : side_tab->scaler_C) : sc;
       std::vector<std::vector<float>> ev_hits;
       ev_hits.reserve(e.n_hits);
       for (int r = 0; r < e.n_hits; ++r) {
         std::vector<float> hit(hits_ptr + (offset + r) * n_feat,
                                hits_ptr + (offset + r) * n_feat + n_feat);
-        sc.inverse(hit);
-        ev_hits.push_back(std::move(hit));
+        esc.inverse(hit);
+        for (const auto& [ir, ip] : cyl_pairs) {
+          const float r = hit[ir], phi = hit[ip];
+          hit[ir] = r * std::cos(phi);
+          hit[ip] = r * std::sin(phi);
+        }
+        ev_hits.push_back(layout.empty() ? std::move(hit) : to_full_layout(layout, hit));
       }
-      all_hits[det][e.ev_idx] = std::move(ev_hits);
+      gen.push_back(std::move(ev_hits));
       offset += e.n_hits;
+    }
+    return gen;
+  };
+
+  for (const auto& det : sim_dets) {
+    if (!det_entries.count(det) || det_entries.at(det).empty())
+      continue;
+    const auto& entries = det_entries.at(det);
+    auto filt = filters.find(det);
+    if (filt == filters.end()) {
+      auto gen = generate(det, entries);
+      for (size_t k = 0; k < entries.size(); ++k)
+        all_hits[det][entries[k].ev_idx] = std::move(gen[k]);
+      continue;
+    }
+    // rejection rounds: entry k still needs need[k] hits
+    const auto& f = filt->second;
+    auto n_cand = [&](int need) { return std::max(1, static_cast<int>(std::ceil(need * f.oversample))); };
+    std::vector<int> need(entries.size());
+    std::vector<size_t> todo(entries.size());
+    for (size_t k = 0; k < entries.size(); ++k) {
+      need[k] = entries[k].n_hits;
+      todo[k] = k;
+      all_hits[det][entries[k].ev_idx].reserve(need[k]);
+    }
+    for (int round = 0; round < 50 && !todo.empty(); ++round) {
+      std::vector<HitEntry> batch;
+      batch.reserve(todo.size());
+      for (size_t k : todo) {
+        batch.push_back(entries[k]);
+        batch.back().n_hits = n_cand(need[k]);
+      }
+      auto gen = generate(det, batch);
+      std::vector<size_t> next;
+      for (size_t b = 0; b < todo.size(); ++b) {
+        const size_t k = todo[b];
+        auto& out = all_hits[det][entries[k].ev_idx];
+        for (auto& hit : gen[b]) {
+          if (need[k] > 0 && f.accept(hit, rng)) {
+            out.push_back(std::move(hit));
+            --need[k];
+          }
+        }
+        if (need[k] > 0)
+          next.push_back(k);
+      }
+      todo.swap(next);
     }
   }
 
@@ -684,34 +1003,34 @@ static std::vector<Event> simulate(int n_events, const Artefacts& art, std::mt19
 }
 
 // -- Convert CFM features to FDD Hit
-static o2::fdd::Hit make_fdd_hit(int trackID, const std::vector<float>& f)
+static o2::fdd::Hit make_fdd_hit(int trackID, int detID, const std::vector<float>& f)
 {
   TVector3 pos(f[0], f[1], f[2]);
   int nPhot = static_cast<int>(std::lround(f[5]));
   if (nPhot < 0)
     nPhot = 0;
-  return o2::fdd::Hit(trackID, 0, pos, static_cast<double>(f[3]),
+  return o2::fdd::Hit(trackID, detID, pos, static_cast<double>(f[3]),
                       static_cast<double>(f[4]), nPhot);
 }
 
 // --Convert CFM features to FT0 HitType
-static o2::ft0::HitType make_ft0_hit(int trackID, const std::vector<float>& f)
+static o2::ft0::HitType make_ft0_hit(int trackID, int detID, const std::vector<float>& f)
 {
   return o2::ft0::HitType(f[0], f[1], f[2],
                           f[3], f[4],
-                          trackID, 0);
+                          trackID, detID);
 }
 
 // -- Convert CFM features to FV0 Hit
 // NOTE: FV0Hit.mTime is stored in seconds in O2 ROOT files.  The CFM scaler was
 // trained with mTime converted to nanoseconds (to avoid the sklearn
 // QuantileTransformer BOUNDS_THRESHOLD=1e-7 clipping bug).  Convert back here.
-static o2::fv0::Hit make_fv0_hit(int trackID, const std::vector<float>& f)
+static o2::fv0::Hit make_fv0_hit(int trackID, int detID, const std::vector<float>& f)
 {
   o2::math_utils::Point3D<float> startPos(f[8], f[9], f[10]);
   o2::math_utils::Point3D<float> endPos(f[0], f[1], f[2]);
   o2::math_utils::Vector3D<float> startMom(f[5], f[6], f[7]);
-  return o2::fv0::Hit(trackID, 0,
+  return o2::fv0::Hit(trackID, detID,
                       startPos, endPos, startMom,
                       static_cast<double>(f[11]),         // startE
                       static_cast<double>(f[3]) * 1e-9,  // endTime  (ns to s)
@@ -722,18 +1041,39 @@ static o2::fv0::Hit make_fv0_hit(int trackID, const std::vector<float>& f)
 // -- Convert CFM features to ITSMFT Hit (shared by ITS and MFT)
 // NOTE: ITSHit/MFTHit.mTime is stored in seconds in O2 ROOT files.  Same
 // ns-to-s back-conversion as FV0 (see above).
-static o2::itsmft::Hit make_itsmft_hit(int trackID, const std::vector<float>& f)
+static o2::itsmft::Hit make_itsmft_hit(int trackID, int detID, const std::vector<float>& f)
 {
   TVector3 startPos(f[8], f[9], f[10]);
   TVector3 endPos(f[0], f[1], f[2]);
   TVector3 mom(f[5], f[6], f[7]);
-  return o2::itsmft::Hit(trackID, 0,
+  return o2::itsmft::Hit(trackID, detID,
                          startPos, endPos, mom,
                          static_cast<double>(f[11]),        // startE
                          static_cast<double>(f[3]) * 1e-9, // endTime  (ns to s)
                          static_cast<double>(f[4]),         // eLoss
                          o2::itsmft::Hit::kTrackEntering,   // startStatus
                          o2::itsmft::Hit::kTrackExiting);   // endStatus
+}
+
+// -- ITSMFT hit with the segment, momentum and Edep rebuilt in the frame of its chip (QEDChipFrame.h)
+// (with maxComp > 0: also up to maxComp companion hits on the same chip, in comps)
+static o2::itsmft::Hit make_chip_frame_hit(bool its, int trackID, int chip, const std::vector<float>& f,
+                                           const QEDChipFrame& chipFrame, std::mt19937& rng, int maxComp = 0,
+                                           std::vector<o2::itsmft::Hit>* comps = nullptr)
+{
+  std::array<double, 3> start{f[8], f[9], f[10]}, end{f[0], f[1], f[2]}, mom{f[5], f[6], f[7]};
+  double edep = f[4];
+  std::vector<QEDChipFrame::Companion> cs;
+  chipFrame.rebuild(its, chip, start, end, mom, edep, rng, maxComp, &cs);
+  for (const auto& c : cs) {
+    const double p2 = c.mom[0] * c.mom[0] + c.mom[1] * c.mom[1] + c.mom[2] * c.mom[2];
+    comps->emplace_back(trackID, chip, TVector3(c.start[0], c.start[1], c.start[2]), TVector3(c.end[0], c.end[1], c.end[2]),
+                        TVector3(c.mom[0], c.mom[1], c.mom[2]), std::sqrt(p2 + 0.000511 * 0.000511), (f[3] + c.dt) * 1e-9, c.edep,
+                        o2::itsmft::Hit::kTrackEntering, o2::itsmft::Hit::kTrackExiting);
+  }
+  return o2::itsmft::Hit(trackID, chip, TVector3(start[0], start[1], start[2]), TVector3(end[0], end[1], end[2]),
+                         TVector3(mom[0], mom[1], mom[2]), static_cast<double>(f[11]), static_cast<double>(f[3]) * 1e-9, edep,
+                         o2::itsmft::Hit::kTrackEntering, o2::itsmft::Hit::kTrackExiting);
 }
 
 // -- Incremental per-detector Hits.root writer
@@ -756,12 +1096,130 @@ struct HitWriter {
 
   // Accumulated statistics across all chunks (for the final summary)
   std::map<std::string, int> n_active, n_hits;
+
+  // Channel / chip ID of each hit from its position in the geometry (as the full simulation assigns
+  // it).  Without a finder every hit gets ID 0, i.e. all signal lands in one digitiser channel.
+  // A hit with no sensitive volume nearby cannot have come from the detector and is not written.
+  const QEDChannelFinder* finder = nullptr;
+  std::map<std::string, long> n_dropped;
+  int channel(const std::string& det, const std::vector<float>& f)
+  {
+    if (!finder)
+      return 0;
+    int id = det == "FDD"   ? finder->fdd(f[0], f[1], f[2])
+             : det == "FT0" ? finder->ft0(f[0], f[1], f[2])
+             : det == "FV0" ? finder->fv0(f[8], f[9], f[10], f[0], f[1], f[2])
+             : det == "ITS" ? finder->its(f[8], f[9], f[10], f[0], f[1], f[2])
+                            : finder->mft(f[8], f[9], f[10], f[0], f[1], f[2]);
+    if (id < 0)
+      ++n_dropped[det];
+    return id;
+  }
   long n_events_total{0};
+
+  // ITS / MFT segments and Edep rebuilt in the chip frame (needs the finder: the chip); without it
+  // the generated segments are written as they are, and the digitiser fires almost no pixels for them
+  const QEDChipFrame* chip_frame = nullptr;
+  std::mt19937 rng_chip_frame;
+  // FT0 clusters (ft0_clusters.json): expanded into their hits, with their own random stream
+  const Ft0Clusters* ft0_clusters = nullptr;
+  std::mt19937 rng_ft0;
+  // FV0 satellites (fv0_satellites.json), with their own random stream
+  const Fv0Satellites* fv0_satellites = nullptr;
+  std::mt19937 rng_fv0;
+  // ITS / MFT hits of one event.  With chains in the chip-frame tables, companions of a leader (QEDChipFrame.h) take
+  // the slots of later hits of the event, so the number of hits is kept.
+  void itsmft_hits(bool its, int trackID, const std::vector<std::vector<float>>& hits, std::vector<o2::itsmft::Hit>& out)
+  {
+    const bool chains = chip_frame && chip_frame->hasChains();
+    std::uniform_real_distribution<double> uni(0., 1.);
+    std::vector<int> id(hits.size());
+    std::vector<double> wc(hits.size(), 0.);
+    for (size_t j = 0; j < hits.size(); ++j) {
+      const auto& f = hits[j];
+      id[j] = channel(its ? "ITS" : "MFT", f);
+      if (id[j] >= 0 && chains)
+        wc[j] = chip_frame->companionShare(its, id[j], std::sqrt(f[5] * f[5] + f[6] * f[6] + f[7] * f[7]));
+    }
+    // hits lead in a weighted random order, the least companion-like first (weight 1 - companion share): soft hits
+    // are left to be taken as companions, as in the full simulation.  A leader may take up to all hits still free,
+    // chosen with weight companion share; those are then not written themselves.
+    std::vector<size_t> order(hits.size());
+    for (size_t j = 0; j < hits.size(); ++j)
+      order[j] = j;
+    if (chains) {
+      std::vector<double> rk(hits.size());
+      for (size_t j = 0; j < hits.size(); ++j)
+        rk[j] = std::log(std::max(uni(rng_chip_frame), 1e-300)) / (1. - wc[j] + 1e-3);
+      std::stable_sort(order.begin(), order.end(), [&](size_t x, size_t y) { return rk[x] > rk[y]; });
+    }
+    std::vector<char> taken(hits.size(), 0);
+    int n_free = 0;
+    for (size_t j = 0; j < hits.size(); ++j)
+      n_free += id[j] >= 0;
+    std::vector<o2::itsmft::Hit> cs;
+    // with "relocate": a leader on a chip already holding a chip-event of this event is turned to a random azimuth
+    // (up to 16 tries for a free chip; the layer is kept): unrelated real tracks rarely share a chip
+    const bool relocate = chains && chip_frame->relocate() && finder;
+    std::vector<int> used;
+    std::vector<float> rot;
+    for (size_t j : order) {
+      if (id[j] < 0 || taken[j])
+        continue;
+      taken[j] = 1;
+      --n_free;
+      if (!chip_frame) {
+        out.push_back(make_itsmft_hit(trackID, id[j], hits[j]));
+        continue;
+      }
+      const std::vector<float>* h = &hits[j];
+      if (relocate && std::find(used.begin(), used.end(), id[j]) != used.end()) {
+        for (int t = 0; t < 16; ++t) {
+          const double a = 2 * M_PI * uni(rng_chip_frame), ca = std::cos(a), sa = std::sin(a);
+          rot = hits[j];
+          for (int b : {0, 5, 8}) { // end, momentum, start
+            rot[b] = ca * hits[j][b] - sa * hits[j][b + 1];
+            rot[b + 1] = sa * hits[j][b] + ca * hits[j][b + 1];
+          }
+          const auto& f = rot;
+          const int c = its ? finder->its(f[8], f[9], f[10], f[0], f[1], f[2]) : finder->mft(f[8], f[9], f[10], f[0], f[1], f[2]);
+          if (c >= 0 && std::find(used.begin(), used.end(), c) == used.end()) {
+            id[j] = c;
+            h = &rot;
+            break;
+          }
+        }
+      }
+      used.push_back(id[j]);
+      cs.clear();
+      out.push_back(make_chip_frame_hit(its, trackID, id[j], *h, *chip_frame, rng_chip_frame, chains ? n_free : 0, &cs));
+      out.insert(out.end(), cs.begin(), cs.end());
+      for (size_t c = 0; c < cs.size(); ++c) { // free hits whose slots the companions take
+        double sum = 0;
+        for (size_t k = 0; k < hits.size(); ++k)
+          sum += (id[k] >= 0 && !taken[k]) ? wc[k] + 1e-9 : 0.;
+        double x = uni(rng_chip_frame) * sum;
+        size_t pick = hits.size();
+        for (size_t k = 0; k < hits.size(); ++k) {
+          if (id[k] >= 0 && !taken[k]) {
+            pick = k;
+            if ((x -= wc[k] + 1e-9) < 0)
+              break;
+          }
+        }
+        taken[pick] = 1;
+        --n_free;
+      }
+    }
+  }
+
+
 
   void open(const Artefacts& art, const std::string& out_dir, const std::string& prefix)
   {
     auto open_file = [&](const std::string& fname) -> std::pair<TFile*, TTree*> {
-      TFile* f = TFile::Open(fname.c_str(), "RECREATE");
+      // ZSTD 5 (ROOT 505) instead of the zlib-1 default: same size, 40 % faster to write, 2x faster for the digitiser to read
+      TFile* f = TFile::Open(fname.c_str(), "RECREATE", "", 505);
       if (!f || f->IsZombie()) {
         LOG(fatal) << "Error: Cannot create file " << fname;
         exit(1);
@@ -807,8 +1265,11 @@ struct HitWriter {
         fdd_hits.clear();
         auto it = event.find("FDD");
         if (it != event.end()) {
-          for (const auto& feat : it->second)
-            fdd_hits.push_back(make_fdd_hit(trackID, feat));
+          for (const auto& feat : it->second) {
+            const int id = channel("FDD", feat);
+            if (id >= 0)
+              fdd_hits.push_back(make_fdd_hit(trackID, id, feat));
+          }
           if (!it->second.empty()) {
             ++n_active["FDD"];
             n_hits["FDD"] += static_cast<int>(it->second.size());
@@ -822,8 +1283,32 @@ struct HitWriter {
         ft0_hits.clear();
         auto it = event.find("FT0");
         if (it != event.end()) {
-          for (const auto& feat : it->second)
-            ft0_hits.push_back(make_ft0_hit(trackID, feat));
+          std::uniform_real_distribution<double> uni(0., 1.);
+          for (const auto& feat : it->second) {
+            const int id = channel("FT0", feat);
+            if (id < 0)
+              continue;
+            if (!ft0_clusters) {
+              ft0_hits.push_back(make_ft0_hit(trackID, id, feat));
+              continue;
+            }
+            std::vector<float> h(feat);
+            h[4] = 0.f; // HitValue (the digitiser skips hits with HitValue > 0)
+            auto cluster = [&](int cid, int n, float t) { // n hits in channel cid at h's position, around time t
+              for (int k = 0; k < n; ++k) {
+                h[3] = t + (n > 1 ? ft0_clusters->dt(n, uni(rng_ft0)) : 0.f);
+                ft0_hits.push_back(make_ft0_hit(trackID, cid, h));
+              }
+            };
+            const int n = ft0_clusters->n_hits(feat[5]); // the leader
+            cluster(id, n, feat[3]);
+            const auto* s = ft0_clusters->satellites(id, n, uni(rng_ft0));
+            for (int k = 0; s && k < static_cast<int>((*s)[0]); ++k) { // its satellites
+              const float* r = s->data() + 1 + 6 * k;
+              h[0] = r[1], h[1] = r[2], h[2] = r[3];
+              cluster(static_cast<int>(r[0]), static_cast<int>(r[5]), feat[3] + r[4]);
+            }
+          }
           if (!it->second.empty()) {
             ++n_active["FT0"];
             n_hits["FT0"] += static_cast<int>(it->second.size());
@@ -837,8 +1322,21 @@ struct HitWriter {
         fv0_hits.clear();
         auto it = event.find("FV0");
         if (it != event.end()) {
-          for (const auto& feat : it->second)
-            fv0_hits.push_back(make_fv0_hit(trackID, feat));
+          const auto has = [&](const char* d) { auto e = event.find(d); return e != event.end() && !e->second.empty(); };
+          const int group = has("FT0") + 2 * has("ITS"); // satellite library group
+          std::vector<std::pair<int, std::vector<float>>> sats;
+          for (const auto& feat : it->second) {
+            const int id = channel("FV0", feat);
+            if (id < 0)
+              continue;
+            fv0_hits.push_back(make_fv0_hit(trackID, id, feat));
+            if (fv0_satellites) {
+              sats.clear();
+              fv0_satellites->expand(feat, id, group, rng_fv0, [&](float x, float y, float z) { return finder ? finder->fv0(x, y, z, x, y, z) : -1; }, sats);
+              for (const auto& [cid, h] : sats)
+                fv0_hits.push_back(make_fv0_hit(trackID, cid, h));
+            }
+          }
           if (!it->second.empty()) {
             ++n_active["FV0"];
             n_hits["FV0"] += static_cast<int>(it->second.size());
@@ -852,8 +1350,7 @@ struct HitWriter {
         its_hits.clear();
         auto it = event.find("ITS");
         if (it != event.end()) {
-          for (const auto& feat : it->second)
-            its_hits.push_back(make_itsmft_hit(trackID, feat));
+          itsmft_hits(true, trackID, it->second, its_hits);
           if (!it->second.empty()) {
             ++n_active["ITS"];
             n_hits["ITS"] += static_cast<int>(it->second.size());
@@ -867,8 +1364,7 @@ struct HitWriter {
         mft_hits.clear();
         auto it = event.find("MFT");
         if (it != event.end()) {
-          for (const auto& feat : it->second)
-            mft_hits.push_back(make_itsmft_hit(trackID, feat));
+          itsmft_hits(false, trackID, it->second, mft_hits);
           if (!it->second.empty()) {
             ++n_active["MFT"];
             n_hits["MFT"] += static_cast<int>(it->second.size());
@@ -903,10 +1399,13 @@ struct HitWriter {
   {
     LOG(info) << "\n  Per-detector statistics:\n";
     for (const auto& det : art.sim_detectors) {
+      std::string dropped;
+      if (finder)
+        dropped = "  not written (no sensitive volume nearby)=" + std::to_string(n_dropped.count(det) ? n_dropped.at(det) : 0);
       LOG(info) << "    " << det
                 << "  active_events=" << (n_active.count(det) ? n_active.at(det) : 0)
                 << "/" << n_events_total
-                << "  total_hits=" << (n_hits.count(det) ? n_hits.at(det) : 0) << "\n";
+                << "  total_hits=" << (n_hits.count(det) ? n_hits.at(det) : 0) << dropped << "\n";
     }
   }
 };
@@ -932,6 +1431,8 @@ int main(int argc, char* argv[])
     ("chunk,c",      bpo::value<int>()->default_value(20000),           "events simulated and written per chunk (bounds peak memory)")
     ("detectors,d",  bpo::value<std::string>()->default_value("ALICE2"),   "comma-separated detectors to simulate (e.g. FT0,ITS), a group alias (ALICE2), or 'all'")
     ("download-models", "download the ONNX models into the cache directory and exit; run this once before starting (parallel) simulation tasks")
+    ("geometry",     bpo::value<std::string>()->default_value(""),      "aligned geometry file: must be the one the digitisers load (<DigiParams.digitizationgeometry_prefix>_geometry-aligned.root, default o2sim_geometry-aligned.root, which is also used when this option is not given and the file exists); hits get the channel / chip ID of the volume at their position. 'none': every hit gets ID 0")
+    ("no-chip-frame", "write the generated ITS / MFT segments as they are, instead of rebuilding them in the chip frame (chipframe.json in models-dir, needs --geometry)")
     ("help,h",       "produce help message");
 
   bpo::variables_map vm;
@@ -1034,7 +1535,66 @@ int main(int argc, char* argv[])
   // trees, and freed before the next one starts, so peak memory is bounded by
   // chunk_size events regardless of the total generation size.
   std::mt19937 rng(seed);
+  QEDChannelFinder finder;
+  // The ITS / MFT hits are placed on the 30 um sensors with this geometry and read back by the digitisers with theirs:
+  // with any other alignment (e.g. the ideal geometry) ~97 % of them miss the sensor and fire no pixel.
+  std::string geom_file = expand(vm["geometry"].as<std::string>());
+  if (geom_file.empty()) {
+    const std::string def = o2::base::NameConf::getAlignedGeomFileName();
+    if (!gSystem->AccessPathName(def.c_str())) {
+      geom_file = def;
+      LOG(info) << "No --geometry given: using " << def << " (what the digitisers load by default)";
+    }
+  } else if (geom_file == "none") {
+    geom_file.clear();
+  }
+  if (!geom_file.empty()) {
+    const char* o2root = std::getenv("O2_ROOT");
+    try {
+      finder.init(geom_file, std::string(o2root ? o2root : "") + "/share/Detectors/FT0/files/Sim2DataChannels.txt");
+    } catch (const std::exception& e) {
+      LOG(fatal) << "Error loading the geometry: " << e.what();
+      return 2;
+    }
+    LOG(info) << "  Geometry  : " << geom_file << " (channel / chip IDs from the hit positions)\n";
+  } else {
+    LOG(warn) << "No geometry (no --geometry, no " << o2::base::NameConf::getAlignedGeomFileName()
+              << "): every hit gets channel / chip ID 0, so the digitisers put all signal in one channel";
+  }
+
+  QEDChipFrame chipFrame;
+  if (finder.ready() && !vm.count("no-chip-frame") && std::ifstream(models_dir + "chipframe.json").good()) {
+    try {
+      chipFrame.init(models_dir + "chipframe.json");
+    } catch (const std::exception& e) {
+      LOG(fatal) << "Error loading chipframe.json: " << e.what();
+      return 2;
+    }
+    LOG(info) << "  Chip frame: ITS / MFT segments and Edep rebuilt in the chip frame (chipframe.json)\n";
+  } else if (finder.ready() && !vm.count("no-chip-frame")) {
+    LOG(warn) << "No chipframe.json in " << models_dir << ": ITS / MFT segments written as generated (few digits)";
+  }
+
+  // layer-share correction of the ITS / MFT hits (QEDChipFrame.h)
+  std::map<std::string, HitFilter> filters;
+  for (bool its : {true, false}) {
+    if (!chipFrame.ready() || chipFrame.layerAccept(its).empty())
+      continue;
+    filters[its ? "ITS" : "MFT"] = {chipFrame.layerOversample(its), [&finder, &chipFrame, its](const std::vector<float>& f, std::mt19937& r) {
+      const int id = its ? finder.its(f[8], f[9], f[10], f[0], f[1], f[2]) : finder.mft(f[8], f[9], f[10], f[0], f[1], f[2]);
+      return id >= 0 && std::uniform_real_distribution<double>(0., 1.)(r) < chipFrame.layerAccept(its)[QEDChipFrame::layer(its, id)];
+    }};
+    LOG(info) << "  Layer shares: " << (its ? "ITS" : "MFT") << " corrected (" << chipFrame.layerOversample(its) << " candidates / hit)\n";
+  }
+
   HitWriter writer;
+  writer.finder = finder.ready() ? &finder : nullptr;
+  writer.chip_frame = chipFrame.ready() ? &chipFrame : nullptr;
+  writer.rng_chip_frame.seed(seed + 7919);
+  writer.ft0_clusters = art.ft0_clusters.on ? &art.ft0_clusters : nullptr;
+  writer.rng_ft0.seed(seed + 104729);
+  writer.fv0_satellites = art.fv0_satellites.on ? &art.fv0_satellites : nullptr;
+  writer.rng_fv0.seed(seed + 15485863);
   try {
     writer.open(art, out_dir.c_str(), prefix);
   } catch (const std::exception& e) {
@@ -1047,7 +1607,7 @@ int main(int argc, char* argv[])
   try {
     for (int done = 0; done < n_events; done += chunk_size) {
       const int n_chunk = std::min(chunk_size, n_events - done);
-      auto events = simulate(n_chunk, art, rng);
+      auto events = simulate(n_chunk, art, rng, filters);
       writer.fill(events);
       LOG(info) << "  " << (done + n_chunk) << " / " << n_events << " events written\n";
     }
