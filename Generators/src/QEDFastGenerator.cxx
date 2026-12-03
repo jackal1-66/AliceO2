@@ -639,7 +639,9 @@ static Artefacts load_artefacts(const std::string& dir, int n_threads,
   {
     std::ifstream fj(dir + "models_onnx.json");
     if (fj) {
-      for (const auto& [det, val] : json::parse(fj).items())
+      // keep the parsed document alive: items() only references it
+      const json models = json::parse(fj);
+      for (const auto& [det, val] : models.items())
         downloadable.insert(det);
     }
   }
