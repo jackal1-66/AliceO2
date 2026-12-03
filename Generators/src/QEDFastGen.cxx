@@ -51,6 +51,7 @@
 #include <functional>
 #include <iostream>
 #include <map>
+#include <set>
 #include <memory>
 #include <random>
 #include <stdexcept>
@@ -348,8 +349,8 @@ static std::string onnx_cache_dir()
 // -- Download ONNX models listed in models_onnx.json
 // The JSON maps detector names to their source paths, e.g.:
 //   { "FDD": "alien://path/to/cfm_FDD.onnx", "FT0": "ccdb://Users/.../cfm_FT0", ... }
-// Each model is downloaded into <onnx_dir>/cfm_<DET>.onnx, which is the path
-// that load_artefacts() looks up first.  Local paths are ignored (nothing to
+// Each model is downloaded into <onnx_dir>/cfm_<DET>.onnx, where load_artefacts()
+// finds it unless <dir> ships its own cfm_<DET>.onnx. Local paths are ignored (nothing to
 // download). Only the detectors in `selected` are fetched (empty = all).
 // Models already present in onnx_dir are reused.  Downloading is meant to run
 // as a dedicated single step (--download-models) before any parallel
@@ -620,22 +621,38 @@ static Artefacts load_artefacts(const std::string& dir, int n_threads,
   opts.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
 
   LOG(info) << "  Loading ONNX sessions:\n";
-  // Models are looked up in the download/cache dir first (where download_models()
-  // puts them), then in the artefact dir (fully local setups), then in the cwd
-  // (legacy behaviour). Only the selected detectors need a session.
+  // Where each model comes from:
+  //  1. <dir>/cfm_<DET>.onnx, if the artefact directory ships the model itself;
+  //  2. <onnx_dir>/cfm_<DET>.onnx (download/cache dir), only if <dir>/models_onnx.json
+  //     lists DET, i.e. the model belongs to these artefacts and download_models() put it there;
+  //  3. ./cfm_<DET>.onnx (legacy behaviour).
+  // The artefact directory takes precedence over the cache: the cache
+  // (${ALICEO2_CCDB_LOCALCACHE}/QEDFastGen/) may hold models of a different artefact set
+  // (e.g. the production ones), which would be silently paired with these tables.
+  // Only the selected detectors need a session.
+  std::set<std::string> downloadable;
+  {
+    std::ifstream fj(dir + "models_onnx.json");
+    if (fj) {
+      for (const auto& [det, val] : json::parse(fj).items())
+        downloadable.insert(det);
+    }
+  }
   for (const auto& det : art.sim_detectors) {
     const std::string fname = "cfm_" + det + ".onnx";
-    std::string path = onnx_dir + fname;
-    if (!std::filesystem::exists(path)) {
-      if (std::filesystem::exists(dir + fname))
-        path = dir + fname;
-      else if (std::filesystem::exists(fname))
-        path = fname;
-      else {
-        LOG(fatal) << "Error: Cannot find " << fname << " in " << onnx_dir << ", " << dir << " or ./";
-        exit(1);
-      }
+    std::string path;
+    if (std::filesystem::exists(dir + fname))
+      path = dir + fname;
+    else if (downloadable.count(det) && std::filesystem::exists(onnx_dir + fname))
+      path = onnx_dir + fname;
+    else if (std::filesystem::exists(fname))
+      path = fname;
+    else {
+      LOG(fatal) << "Error: Cannot find " << fname << " in " << dir
+                 << (downloadable.count(det) ? ", " + onnx_dir : std::string()) << " or ./";
+      exit(1);
     }
+    LOG(info) << "    " << det << ": " << path << "\n";
     OrtSession os;
     os.session = std::make_unique<Ort::Session>(ort_env(), path.c_str(), opts);
     for (size_t i = 0; i < os.session->GetInputCount(); ++i) {
