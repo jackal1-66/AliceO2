@@ -66,8 +66,20 @@ class QEDChannelFinder
     if (!TGeoManager::Import(geomFile.c_str())) {
       throw std::runtime_error("cannot read geometry " + geomFile);
     }
-    o2::its::GeometryTGeo::Instance()->Build(0);
-    o2::mft::GeometryTGeo::Instance()->Build(0);
+    initFromGeoManager(ft0Lut);
+  }
+  /// use the geometry already in gGeoManager (e.g. the aligned geometry a digitiser has loaded)
+  void initFromGeoManager(const std::string& ft0Lut)
+  {
+    if (!gGeoManager) {
+      throw std::runtime_error("no geometry loaded (gGeoManager is null)");
+    }
+    if (!o2::its::GeometryTGeo::Instance()->isBuilt()) {
+      o2::its::GeometryTGeo::Instance()->Build(0);
+    }
+    if (!o2::mft::GeometryTGeo::Instance()->isBuilt()) {
+      o2::mft::GeometryTGeo::Instance()->Build(0);
+    }
     std::ifstream in(ft0Lut);
     int v;
     while (in >> v) {

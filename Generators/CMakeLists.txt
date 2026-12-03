@@ -201,20 +201,28 @@ o2_add_executable(merge-evtpool
                                         ROOT::Net
                                         Boost::program_options)
 
+# QED fast generator: library (also used by the digitisers to inject QED hits without files) and executable.
+# A separate library rather than part of O2::Generators, so that the detector libraries it needs (ITS / MFT geometry,
+# FIT hit types, CCDB) do not become dependencies of every O2::Generators user.
+o2_add_library(QEDFastGen
+               SOURCES src/QEDFastGenerator.cxx
+               PUBLIC_LINK_LIBRARIES O2::CCDB
+                                     O2::CommonUtils
+                                     O2::DataFormatsFDD
+                                     O2::DataFormatsFT0
+                                     O2::DataFormatsFV0
+                                     O2::ITSMFTSimulation
+                                     O2::ITSBase
+                                     O2::MFTBase
+                                     ROOT::Core
+                                     ROOT::Geom
+                                     onnxruntime::onnxruntime
+                               PRIVATE_LINK_LIBRARIES nlohmann_json::nlohmann_json)
+
 o2_add_executable(qed-fast-gen
                   COMPONENT_NAME generators
                   SOURCES src/QEDFastGen.cxx
-                  PUBLIC_LINK_LIBRARIES O2::Generators
-                                        O2::CCDB
-                                        O2::DataFormatsFDD
-                                        O2::DataFormatsFT0
-                                        O2::DataFormatsFV0
-                                        O2::ITSMFTSimulation
-                                        O2::ITSBase
-                                        O2::MFTBase
-                                        ROOT::Core
-                                        ROOT::Geom
-                                        onnxruntime::onnxruntime
+                  PUBLIC_LINK_LIBRARIES O2::QEDFastGen
                                         Boost::program_options)
 
 o2_data_file(COPY share/external DESTINATION Generators)
