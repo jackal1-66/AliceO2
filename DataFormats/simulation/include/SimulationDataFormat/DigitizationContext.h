@@ -21,6 +21,9 @@
 #include "DataFormatsParameters/GRPObject.h"
 #include <GPUCommonLogger.h>
 #include <unordered_map>
+#include <functional>
+#include <string_view>
+#include <typeinfo>
 #include <MathUtils/Cartesian.h>
 #include <DataFormatsCalibration/MeanVertexObject.h>
 #include <DataFormatsCTP/Digits.h>
@@ -117,6 +120,14 @@ class DigitizationContext
   /// (Only copies collision context without QED information. This can be added to the result with the fillQED method
   ///  in a second step. Takes as input a timeframe indices collection)
   DigitizationContext extractSingleTimeframe(int timeframeid, std::vector<std::tuple<int, int, int>> const& timeframeindices, std::vector<int> const& sources_to_offset);
+
+  /// Process-wide provider of QED hits (source QEDSOURCEID), replacing the QED hit files (e.g. the QED fast generator
+  /// running inside the digitiser). Called by retrieveHits as provider(detector, entryID, hits, typeid(hit type)),
+  /// with hits a std::vector<hit type>* to fill; returns false if it has no hits for that detector. When a provider is
+  /// set, initSimChains does not open QED hit files.
+  using QEDHitProvider = std::function<bool(o2::detectors::DetID, int, void*, std::type_info const&)>;
+  static void setQEDHitProvider(QEDHitProvider provider);
+  static QEDHitProvider const& getQEDHitProvider();
 
   /// function reading the hits from a chain (previously initialized with initSimChains
   /// The hits pointer will be initialized (what to we do about ownership??)
@@ -219,6 +230,20 @@ inline void DigitizationContext::retrieveHits(std::vector<TChain*> const& chains
                                               int entryID,
                                               std::vector<T>* hits) const
 {
+  if (sourceID == QEDSOURCEID) {
+    auto const& provider = getQEDHitProvider();
+    if (provider) {
+      // the hit branch is "<detector name>Hit"
+      std::string_view br(brname);
+      if (br.size() > 3 && br.substr(br.size() - 3) == "Hit") {
+        const int id = o2::detectors::DetID::nameToID(std::string(br.substr(0, br.size() - 3)).c_str());
+        if (id >= o2::detectors::DetID::First) {
+          provider(o2::detectors::DetID(id), entryID, hits, typeid(T));
+        }
+      }
+      return; // no QED files with a provider (a detector without QED hits keeps hits as they are, as with a missing file)
+    }
+  }
   if (chains.size() <= sourceID) {
     return;
   }

@@ -92,6 +92,18 @@ void DigitizationContext::setSimPrefixes(std::vector<std::string> const& prefixe
   mSimPrefixes = prefixes;
 }
 
+namespace
+{
+DigitizationContext::QEDHitProvider& qedHitProvider()
+{
+  static DigitizationContext::QEDHitProvider provider;
+  return provider;
+}
+} // namespace
+
+void DigitizationContext::setQEDHitProvider(QEDHitProvider provider) { qedHitProvider() = std::move(provider); }
+DigitizationContext::QEDHitProvider const& DigitizationContext::getQEDHitProvider() { return qedHitProvider(); }
+
 bool DigitizationContext::initSimChains(o2::detectors::DetID detid, std::vector<TChain*>& simchains) const
 {
   if (!(simchains.size() == 0)) {
@@ -117,8 +129,8 @@ bool DigitizationContext::initSimChains(o2::detectors::DetID detid, std::vector<
     simchains.back()->AddFile(o2::base::DetectorNameConf::getHitsFileName(detid, mSimPrefixes[source].data()).c_str());
   }
 
-  // QED part
-  if (mEventRecordsWithQED.size() > 0) {
+  // QED part (not from files when a QED hit provider is set, see setQEDHitProvider)
+  if (mEventRecordsWithQED.size() > 0 && !getQEDHitProvider()) {
     if (mSimPrefixes.size() >= QEDSOURCEID) {
       LOG(fatal) << "Too many signal chains; crashes with QED source ID";
     }
