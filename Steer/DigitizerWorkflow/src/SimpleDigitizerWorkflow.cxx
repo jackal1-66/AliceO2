@@ -22,6 +22,7 @@
 #include "Framework/InputSpec.h"
 #include "Algorithm/RangeTokenizer.h"
 #include "SimReaderSpec.h"
+#include "QEDFastGenInjection.h"
 #include "DetectorsCommonDataFormats/DetID.h"
 #include "CommonUtils/NameConf.h"
 #include "CommonUtils/ConfigurableParam.h"
@@ -231,6 +232,12 @@ void customize(std::vector<o2::framework::ConfigParamSpec>& workflowOptions)
 
   // option to propagate CTP Lumi scaler counts (if >=0) into the CTP digits
   workflowOptions.push_back(ConfigParamSpec{"store-ctp-lumi", VariantType::Float, -1.f, {"store CTP lumi scaler in CTP digits (if >= 0)"}});
+
+  // QED hits generated in memory by the QED fast generator instead of read from QED hit files (needs the QED
+  // interaction records in the collision context, as with --simPrefixQED)
+  workflowOptions.push_back(ConfigParamSpec{"qed-fastgen-models", VariantType::String, "${O2_ROOT}/share/Generators/QEDFastGen", {"QED fast generator artefact directory (with --qed-fastgen-nevents)"}});
+  workflowOptions.push_back(ConfigParamSpec{"qed-fastgen-nevents", VariantType::Int, 0, {"if > 0: generate this many QED events with the QED fast generator in each digitiser process instead of reading QED hit files (= o2-generators-qed-fast-gen -n)"}});
+  workflowOptions.push_back(ConfigParamSpec{"qed-fastgen-seed", VariantType::String, "0", {"seed of the QED fast generator (= o2-generators-qed-fast-gen -s)"}});
   o2::itsmft::DPLAlpideParamInitializer::addConfigOption(workflowOptions);
 }
 
@@ -535,6 +542,12 @@ WorkflowSpec defineDataProcessing(ConfigContext const& configcontext)
   // all compatible)
   ConfigurableParam::setValue("DigiParams.digitizationgeometry_prefix", simPrefixes[0]);
   ConfigurableParam::setValue("DigiParams.grpfile", grpfile);
+
+  if (initServices && configcontext.options().get<int>("qed-fastgen-nevents") > 0) {
+    o2::steer::installQEDFastGenProvider(configcontext.options().get<std::string>("qed-fastgen-models"),
+                                         configcontext.options().get<int>("qed-fastgen-nevents"),
+                                         static_cast<uint32_t>(std::stoul(configcontext.options().get<std::string>("qed-fastgen-seed"))));
+  }
 
   LOG(info) << "MC-TRUTH " << !configcontext.options().get<bool>("disable-mc");
   bool mctruth = !configcontext.options().get<bool>("disable-mc");

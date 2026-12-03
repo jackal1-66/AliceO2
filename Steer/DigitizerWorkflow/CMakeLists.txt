@@ -23,6 +23,7 @@ o2_add_executable(digitizer-workflow
                           src/PHOSDigitizerSpec.cxx
                           src/CPVDigitizerSpec.cxx
                           src/SimReaderSpec.cxx
+                          src/QEDFastGenInjection.cxx
                           src/SimpleDigitizerWorkflow.cxx
                           src/TPCDigitizerSpec.cxx
                           src/TPCSectorDigitization.cxx
@@ -34,6 +35,7 @@ o2_add_executable(digitizer-workflow
                           $<$<BOOL:${ENABLE_UPGRADES}>:src/IOTOFDigitizerSpec.cxx>
                   PUBLIC_LINK_LIBRARIES O2::Framework
                                         O2::Steer
+                                        O2::QEDFastGen
                                         O2::CommonConstants
                                         O2::EMCALSimulation
                                         O2::EMCALWorkflow
